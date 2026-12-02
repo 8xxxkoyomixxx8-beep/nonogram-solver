@@ -403,7 +403,7 @@ function main() {
   // phases so that one hard puzzle cannot starve the others: first a
   // small attempt on every puzzle, then extra diversified attempts on
   // the unsolved ones while budget remains.
-  let globalRemaining = 9000;
+  let globalRemaining = 10000;
   const results = new Map();
   for (const job of jobs) {
     const allowance = Math.min(400, Math.max(0, globalRemaining));
@@ -415,6 +415,8 @@ function main() {
     { seed: 1, cap: 800 },
     { seed: 2, cap: 1300 },
     { seed: 3, cap: 2600 },
+    { seed: 4, cap: 2600 },
+    { seed: 5, cap: 3400 },
   ];
   for (const att of extraAttempts) {
     for (const job of jobs) {
