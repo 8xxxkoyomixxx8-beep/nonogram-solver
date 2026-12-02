@@ -1,9 +1,15 @@
-// Nonogram solver: DP line deduction + deterministic backtracking search
-// with diversified restarts under a deterministic node budget.
+// Nonogram solver, two deterministic engines:
+//  1. DP line deduction + backtracking search with diversified restarts
+//     under a deterministic node budget (exact; solves the small puzzles).
+//  2. Belief-propagation decimation for the large random puzzles, where
+//     line propagation alone fixes almost nothing: weighted counting DP
+//     over the line automata gives per-cell marginals; the most confident
+//     cells are fixed in batches (bisected on contradiction, a lone
+//     culprit flipped), BP is re-run, and this repeats to a full grid.
 // Runs as `node /bot/main.ts` on Node 22. Node built-ins only.
 // Cell encoding: 0 = unknown, 1 = filled ('#'), 2 = empty ('.').
 // Deterministic: no clock, no randomness, no environment reads. All
-// budgets are work counters (search nodes), never time.
+// budgets are work counters (search nodes / BP iterations), never time.
 
 import { readFileSync, writeFileSync, mkdirSync, existsSync } from "node:fs";
 import { join } from "node:path";
@@ -379,6 +385,253 @@ function solvePuzzle(puzzle, attempts, allowance) {
   return { grid: fb, nodes: nodesUsed, solved: false };
 }
 
+
+// ---------- Belief propagation + decimation ----------
+// Weighted counting DP on one line: like deduceLine's automaton DP, but
+// each unknown cell's filled/empty transition is weighted by the prior
+// coming from the perpendicular direction. Writes, for every unknown
+// cell of the line, the (unnormalised) likelihood of filled / empty
+// implied by THIS line alone (the cell's own prior excluded), into
+// msgF/msgE (indexed by position in the line). Returns false when the
+// line has no completion consistent with the fixed cells.
+function lineMsg(line, grid, base, step, priorF, priorE, msgF, msgE) {
+  const n = line.len;
+  const S = line.S;
+  const fwd = line.fwdC;
+  const bwd = line.bwdC;
+  const tE = line.transEmpty;
+  const tF = line.transFilled;
+  fwd.fill(0);
+  fwd[line.start] = 1;
+  for (let i = 0; i < n; i++) {
+    const cur = i * S;
+    const nxt = (i + 1) * S;
+    const v = grid[base + i * step];
+    const aE = v === 0 || v === 2;
+    const aF = v === 0 || v === 1;
+    const wE = v === 0 ? priorE[i] : 1;
+    const wF = v === 0 ? priorF[i] : 1;
+    let mx = 0;
+    for (let s = 0; s < S; s++) {
+      const w = fwd[cur + s];
+      if (w === 0) continue;
+      if (aE) {
+        const t = tE[s];
+        if (t >= 0) { fwd[nxt + t] += w * wE; if (fwd[nxt + t] > mx) mx = fwd[nxt + t]; }
+      }
+      if (aF) {
+        const t = tF[s];
+        if (t >= 0) { fwd[nxt + t] += w * wF; if (fwd[nxt + t] > mx) mx = fwd[nxt + t]; }
+      }
+    }
+    if (mx > 0) for (let s = 0; s < S; s++) fwd[nxt + s] /= mx;
+  }
+  let total = 0;
+  {
+    const off = n * S;
+    for (let s = 0; s < S; s++) if (line.accept[s]) total += fwd[off + s];
+  }
+  if (total === 0) return false;
+  bwd.fill(0);
+  {
+    const off = n * S;
+    for (let s = 0; s < S; s++) bwd[off + s] = line.accept[s];
+  }
+  for (let i = n - 1; i >= 0; i--) {
+    const cur = i * S;
+    const nxt = (i + 1) * S;
+    const v = grid[base + i * step];
+    const aE = v === 0 || v === 2;
+    const aF = v === 0 || v === 1;
+    const wE = v === 0 ? priorE[i] : 1;
+    const wF = v === 0 ? priorF[i] : 1;
+    let mx = 0;
+    for (let s = 0; s < S; s++) {
+      let w = 0;
+      if (aE) {
+        const t = tE[s];
+        if (t >= 0) w += bwd[nxt + t] * wE;
+      }
+      if (aF) {
+        const t = tF[s];
+        if (t >= 0) w += bwd[nxt + t] * wF;
+      }
+      bwd[cur + s] = w;
+      if (w > mx) mx = w;
+    }
+    if (mx > 0) for (let s = 0; s < S; s++) bwd[cur + s] /= mx;
+  }
+  for (let i = 0; i < n; i++) {
+    if (grid[base + i * step] !== 0) { msgF[i] = 1; msgE[i] = 1; continue; }
+    const cur = i * S;
+    const nxt = (i + 1) * S;
+    let cF = 0;
+    let cE = 0;
+    for (let s = 0; s < S; s++) {
+      const w = fwd[cur + s];
+      if (w === 0) continue;
+      const t1 = tF[s];
+      if (t1 >= 0) cF += w * bwd[nxt + t1];
+      const t2 = tE[s];
+      if (t2 >= 0) cE += w * bwd[nxt + t2];
+    }
+    msgF[i] = cF;
+    msgE[i] = cE;
+  }
+  return true;
+}
+
+// Solve one puzzle by BP decimation. `budget` is a shared object
+// { left } counting BP iterations across the whole run; this call also
+// stops after `perPuzzleCap` BP iterations of its own. Returns
+// { grid, solved, bpUsed } (grid null when unsolved).
+function solveDecim(puzzle, opts, budget) {
+  const { W, H } = puzzle;
+  const N = W * H;
+  const mkLines = (clues, len) => clues.map((c) => {
+    const L = buildLine(len, c);
+    L.fwdC = new Float64Array((len + 1) * L.S);
+    L.bwdC = new Float64Array((len + 1) * L.S);
+    return L;
+  });
+  const rowLines = mkLines(puzzle.rowClues, W);
+  const colLines = mkLines(puzzle.colClues, H);
+  const changedBuf = new Int32Array(Math.max(W, H) + 2);
+  const rowInQ = new Uint8Array(H);
+  const colInQ = new Uint8Array(W);
+  function propagate(grid, seedRows, seedCols) {
+    const rq = [];
+    const cq = [];
+    let rh = 0, ch = 0;
+    rowInQ.fill(0);
+    colInQ.fill(0);
+    for (const r of seedRows) if (!rowInQ[r]) { rowInQ[r] = 1; rq.push(r); }
+    for (const c of seedCols) if (!colInQ[c]) { colInQ[c] = 1; cq.push(c); }
+    while (rh < rq.length || ch < cq.length) {
+      while (rh < rq.length) {
+        const r = rq[rh++];
+        rowInQ[r] = 0;
+        const n = deduceLine(rowLines[r], grid, r * W, 1, changedBuf);
+        if (n < 0) return false;
+        for (let i = 0; i < n; i++) {
+          const c = changedBuf[i] % W;
+          if (!colInQ[c]) { colInQ[c] = 1; cq.push(c); }
+        }
+      }
+      while (ch < cq.length) {
+        const c = cq[ch++];
+        colInQ[c] = 0;
+        const n = deduceLine(colLines[c], grid, c, W, changedBuf);
+        if (n < 0) return false;
+        for (let i = 0; i < n; i++) {
+          const r = (changedBuf[i] / W) | 0;
+          if (!rowInQ[r]) { rowInQ[r] = 1; rq.push(r); }
+        }
+      }
+    }
+    return true;
+  }
+  const clamp = (x) => Math.max(-30, Math.min(30, x));
+  const damp = opts.damping;
+  function runBP(grid, iters) {
+    const LRr = new Float64Array(N);
+    const LRc = new Float64Array(N);
+    const pF = new Float64Array(Math.max(W, H));
+    const pE = new Float64Array(Math.max(W, H));
+    const mF = new Float64Array(Math.max(W, H));
+    const mE = new Float64Array(Math.max(W, H));
+    for (let it = 0; it < iters; it++) {
+      for (let r = 0; r < H; r++) {
+        for (let c = 0; c < W; c++) {
+          const p = 1 / (1 + Math.exp(-clamp(LRc[r * W + c])));
+          pF[c] = p;
+          pE[c] = 1 - p;
+        }
+        if (!lineMsg(rowLines[r], grid, r * W, 1, pF, pE, mF, mE)) return null;
+        for (let c = 0; c < W; c++) {
+          if (grid[r * W + c] !== 0) continue;
+          const lr = Math.log((mF[c] + 1e-300) / (mE[c] + 1e-300));
+          LRr[r * W + c] = (1 - damp) * LRr[r * W + c] + damp * clamp(lr);
+        }
+      }
+      for (let c = 0; c < W; c++) {
+        for (let r = 0; r < H; r++) {
+          const p = 1 / (1 + Math.exp(-clamp(LRr[r * W + c])));
+          pF[r] = p;
+          pE[r] = 1 - p;
+        }
+        if (!lineMsg(colLines[c], grid, c, W, pF, pE, mF, mE)) return null;
+        for (let r = 0; r < H; r++) {
+          if (grid[r * W + c] !== 0) continue;
+          const lr = Math.log((mF[r] + 1e-300) / (mE[r] + 1e-300));
+          LRc[r * W + c] = (1 - damp) * LRc[r * W + c] + damp * clamp(lr);
+        }
+      }
+    }
+    const bel = new Float64Array(N);
+    for (let i = 0; i < N; i++) bel[i] = LRr[i] + LRc[i];
+    return bel;
+  }
+  const allRows = [];
+  for (let r = 0; r < H; r++) allRows.push(r);
+  const allCols = [];
+  for (let c = 0; c < W; c++) allCols.push(c);
+  const grid = new Int8Array(N);
+  if (!propagate(grid, allRows, allCols)) return { grid: null, solved: false, bpUsed: 0 };
+  let bpUsed = 0;
+  let B = opts.batch0;
+  for (let stage = 0; stage < opts.maxStages; stage++) {
+    let unk = 0;
+    for (let i = 0; i < N; i++) if (grid[i] === 0) unk++;
+    if (unk === 0) return { grid, solved: true, bpUsed };
+    if (bpUsed + opts.bpIters > opts.perPuzzleCap) break;
+    if (budget.left < opts.bpIters) break;
+    budget.left -= opts.bpIters;
+    bpUsed += opts.bpIters;
+    const bel = runBP(grid, opts.bpIters);
+    if (!bel) return { grid: null, solved: false, bpUsed };
+    const cand = [];
+    for (let i = 0; i < N; i++) if (grid[i] === 0) cand.push(i);
+    cand.sort((a, b) => {
+      const d = Math.abs(bel[b]) - Math.abs(bel[a]);
+      return d !== 0 ? d : a - b;
+    });
+    let size = Math.min(B, cand.length);
+    while (true) {
+      const snap = Int8Array.from(grid);
+      const rows = new Set();
+      const cols = new Set();
+      for (let j = 0; j < size; j++) {
+        const pos = cand[j];
+        grid[pos] = bel[pos] >= 0 ? 1 : 2;
+        rows.add((pos / W) | 0);
+        cols.add(pos % W);
+      }
+      if (propagate(grid, [...rows], [...cols])) {
+        B = Math.min(opts.batchMax, B * 2);
+        break;
+      }
+      grid.set(snap);
+      if (size === 1) {
+        // The single most confident cell contradicts: it must be the
+        // other value (assuming earlier fixes hold). Flip it for good.
+        const pos = cand[0];
+        grid[pos] = bel[pos] >= 0 ? 2 : 1;
+        if (!propagate(grid, [(pos / W) | 0], [pos % W])) {
+          return { grid: null, solved: false, bpUsed };
+        }
+        B = opts.batch0;
+        break;
+      }
+      size = Math.ceil(size / 2);
+    }
+  }
+  let unk = 0;
+  for (let i = 0; i < N; i++) if (grid[i] === 0) unk++;
+  if (unk === 0) return { grid, solved: true, bpUsed };
+  return { grid: null, solved: false, bpUsed };
+}
+
 // ---------- Main ----------
 
 function main() {
@@ -392,21 +645,26 @@ function main() {
     const puzzle = parsePuzzle(readFileSync(pfile, "utf8"));
     jobs.push({ id, puzzle });
   }
-  // Deterministic order: smaller puzzles first (they are cheapest to
-  // solve, which preserves the shared node budget for the large ones).
+  // Deterministic order: smaller puzzles first (cheapest to solve,
+  // which preserves the shared budgets for the large ones).
   jobs.sort((a, b) => {
     const d = a.puzzle.W * a.puzzle.H - b.puzzle.W * b.puzzle.H;
     if (d !== 0) return d;
     return a.id < b.id ? -1 : 1;
   });
-  // One shared deterministic work budget across the whole set, spent in
-  // phases so that one hard puzzle cannot starve the others: first a
-  // small attempt on every puzzle, then extra diversified attempts on
-  // the unsolved ones while budget remains.
-  let globalRemaining = 10000;
   const results = new Map();
+  // Phase A: exact search. One shared deterministic node budget; a
+  // first attempt on every puzzle, then extra diversified attempts on
+  // the small/medium unsolved ones (the large ones go to phase B).
+  let globalRemaining = 6000;
   for (const job of jobs) {
-    const allowance = Math.min(400, Math.max(0, globalRemaining));
+    // Large puzzles are never solved by the exact search within these
+    // caps (line propagation fixes ~1 cell there); give them a
+    // zero-node allowance so they only pay for the root propagation
+    // that produces their fallback grid, and go straight to phase B.
+    const allowance = job.puzzle.W * job.puzzle.H > 2100
+      ? 0
+      : Math.min(400, Math.max(0, globalRemaining));
     const res = solvePuzzle(job.puzzle, [{ seed: 0, cap: 400 }], allowance);
     globalRemaining -= res.nodes;
     results.set(job.id, res);
@@ -414,18 +672,33 @@ function main() {
   const extraAttempts = [
     { seed: 1, cap: 800 },
     { seed: 2, cap: 1300 },
-    { seed: 3, cap: 2600 },
-    { seed: 4, cap: 2600 },
-    { seed: 5, cap: 3400 },
   ];
   for (const att of extraAttempts) {
     for (const job of jobs) {
       if (results.get(job.id).solved) continue;
+      if (job.puzzle.W * job.puzzle.H > 2100) continue;
       if (globalRemaining <= 0) break;
       const allowance = Math.min(att.cap, globalRemaining);
       const res = solvePuzzle(job.puzzle, [att], allowance);
       globalRemaining -= res.nodes;
       if (res.solved) results.set(job.id, res);
+    }
+  }
+  // Phase B: BP decimation for whatever the exact search could not
+  // solve, under a shared deterministic BP-iteration budget.
+  const bpBudget = { left: 3600 };
+  const phases = [
+    { damping: 0.5, bpIters: 12, batch0: 16, batchMax: 128, maxStages: 400, perPuzzleCap: 900 },
+    { damping: 0.3, bpIters: 18, batch0: 8, batchMax: 64, maxStages: 400, perPuzzleCap: 500 },
+  ];
+  for (const opts of phases) {
+    for (const job of jobs) {
+      if (results.get(job.id).solved) continue;
+      if (bpBudget.left < opts.bpIters) break;
+      const res = solveDecim(job.puzzle, opts, bpBudget);
+      if (res.solved) {
+        results.set(job.id, { grid: res.grid, nodes: 0, solved: true });
+      }
     }
   }
   for (const job of jobs) {
